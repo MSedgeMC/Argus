@@ -35,12 +35,33 @@ fn lock_directory(dir: &Path) -> io::Result<fs::File> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
         .open(path)
 }
+/// Off Windows the lease is an advisory lock on the same file: it excludes
+/// other Argus processes that take it, and closing the handle releases it.
+/// There is no delete-on-close, so the empty file stays.
 #[cfg(not(windows))]
-fn lock_directory(_dir: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "history directory lease is only supported on Windows",
-    ))
+fn lock_directory(dir: &Path) -> io::Result<fs::File> {
+    let path = dir.join(".argus-history-maintenance.lock");
+    if let Ok(existing) = fs::symlink_metadata(&path)
+        && (!existing.file_type().is_file() || existing.len() != 0)
+    {
+        return Err(invalid());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        // Another process holds the lease: retry later, as the Windows open
+        // does when it fails with a sharing violation.
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 pub(super) fn today() -> i64 {
     unix_ms().div_euclid(DAY_MS)
